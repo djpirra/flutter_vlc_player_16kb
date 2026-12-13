@@ -255,21 +255,25 @@ class VlcPlayerController extends ValueNotifier<VlcPlayerValue> {
           );
         case VlcMediaEventType.buffering:
         case VlcMediaEventType.timeChanged:
+          // iOS sends track and speed snapshots on playing. A clock tick
+          // or buffering notification carries no new selection.
+          final sparse = Platform.isIOS;
           value = value.copyWith(
             isEnded: false,
             isBuffering: event.mediaEventType == VlcMediaEventType.buffering,
             position: event.position,
             duration: event.duration,
-            playbackSpeed: event.playbackSpeed,
+            playbackSpeed: sparse ? null : event.playbackSpeed,
             bufferPercent: event.bufferPercent,
             size: event.size,
-            audioTracksCount: event.audioTracksCount,
-            activeAudioTrack: event.activeAudioTrack,
-            spuTracksCount: event.spuTracksCount,
-            activeSpuTrack: event.activeSpuTrack,
+            audioTracksCount: sparse ? null : event.audioTracksCount,
+            activeAudioTrack: sparse ? null : event.activeAudioTrack,
+            spuTracksCount: sparse ? null : event.spuTracksCount,
+            activeSpuTrack: sparse ? null : event.activeSpuTrack,
             isPlaying: event.isPlaying,
-            playingState:
-                (event.isPlaying ?? false)
+            playingState: event.mediaEventType == VlcMediaEventType.buffering
+                ? PlayingState.buffering
+                : (event.isPlaying ?? false)
                     ? PlayingState.playing
                     : value.playingState,
             errorDescription: VlcPlayerValue.noError,
@@ -486,6 +490,19 @@ class VlcPlayerController extends ValueNotifier<VlcPlayerValue> {
     );
 
     return;
+  }
+
+  /// Best-effort counters for the current iOS media. Unavailable counters
+  /// are omitted, including when an older native plugin is installed.
+  Future<Map<String, int>?> playbackStats() async {
+    if (!Platform.isIOS || _isDisposed || !value.isInitialized) return null;
+    try {
+      return await MethodChannel('flutter_video_plugin/recovery/$_viewId')
+          .invokeMapMethod<String, int>('playbackStats')
+          .timeout(const Duration(milliseconds: 500));
+    } on Exception {
+      return null;
+    }
   }
 
   /// Starts playing the video.
