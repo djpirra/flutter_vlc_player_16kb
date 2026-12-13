@@ -1280,6 +1280,9 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
             case .stopped:
                 self.cachedIsPlaying = false
                 event = ["event": "stopped"]
+            case .ended:
+                self.cachedIsPlaying = false
+                event = ["event": "ended", "position": position, "duration": duration]
             case .error: event = ["event": "error"]
             case .playing, .buffering:
                 if newState == .playing { self.cachedIsPlaying = true }
