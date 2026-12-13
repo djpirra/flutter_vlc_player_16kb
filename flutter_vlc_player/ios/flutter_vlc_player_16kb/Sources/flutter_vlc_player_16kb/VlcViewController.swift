@@ -71,7 +71,8 @@ public class VLCViewController: NSObject, FlutterPlatformView {
     private var lastMediaUri: String = ""
     private var lastMediaIsAsset: Bool = false
     private var lastMediaHwAcc: Int = 0
-    private var lastMediaOptions: [String] = []
+    // Media replacements must inherit options from this player only.
+    private(set) var lastMediaOptions: [String] = []
 
     public func view() -> UIView {
         return self.hostedView
@@ -125,11 +126,21 @@ public class VLCViewController: NSObject, FlutterPlatformView {
         self.vlcMediaPlayer.play()
     }
     
+    private var resizeGeneration = 0
+
+    private func cancelResize() {
+        resizeGeneration &+= 1
+        pendingSubtitleSizeRestore?.cancel()
+        pendingSubtitleSizeRestore = nil
+    }
+
     public func pause() {
+        cancelResize()
         self.vlcMediaPlayer.pause()
     }
     
     public func stop() {
+        cancelResize()
         self.vlcMediaPlayer.stop()
     }
     
@@ -624,8 +635,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             print("[VLC-SPU] retryRestoreSubtitleTrack: \(actual == resolvedIndex ? "success" : "gave up") track=\(resolvedIndex)")
             return
         }
+        let generation = resizeGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self else { return }
+            guard let self, self.resizeGeneration == generation else { return }
             self.retryRestoreSubtitleTrack(trackIndex: trackIndex, trackLabel: trackLabel, audioTrack: audioTrack, remainingAttempts: remainingAttempts - 1)
         }
     }
@@ -689,8 +701,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
 
         if let subData = lastExternalSubtitleData {
+            cancelResize()
             let capturedRelSize = relSize
-            print("[VLC-SPU] setSubtitleHeightScale (external): relSize=\(relSize)")
 
             // Briefly hide the current subtitle so there's no flash of old-size text.
             self.vlcMediaPlayer.currentVideoSubTitleIndex = -1
@@ -770,6 +782,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         print("[VLC-SPU] setSubtitleHeightScale (embedded): relSize=\(relSize) vlcReal=\(vlcRealIndex) → scheduling reload for track \(trackToRestore)")
 
+        cancelResize()
+        // Never restart paused media to change a subtitle font.
+        guard lastKnownIsPlaying else { return }
+        let generation = resizeGeneration
         let capturedRelSize = relSize
         let capturedTrack   = trackToRestore
         let capturedAudio   = Int32(self.vlcMediaPlayer.selectedAudioTrackIndex)
@@ -784,7 +800,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let capturedLabel: String? = (vlcMediaPlayer.videoSubTitlesNames as? [Int: String])?[Int(trackToRestore)]
 
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.resizeGeneration == generation, self.lastKnownIsPlaying else { return }
             print("[VLC-SPU] setSubtitleHeightScale (embedded): reloading media relSize=\(capturedRelSize) pos=\(capturedPos)ms label=\(capturedLabel ?? "?")")
 
             // Build a fresh VLCMedia with the updated freetype option.
@@ -823,7 +839,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 let seekFraction = Float(capturedPos - 2000) / Float(duration)
                 if seekFraction > 0 && seekFraction < 1 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                        guard let self else { return }
+                        guard let self, self.resizeGeneration == generation else { return }
                         self.vlcMediaPlayer.position = seekFraction
                         print("[VLC-SPU] setSubtitleHeightScale (embedded): sought to \(seekFraction) after reload")
                     }
@@ -834,7 +850,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             // the container.  Prefer matching by label (survives index shifts);
             // fall back to the original index if no label was captured.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                guard let self else { return }
+                guard let self, self.resizeGeneration == generation else { return }
                 self.retryRestoreSubtitleTrack(
                     trackIndex: capturedTrack,
                     trackLabel: capturedLabel,
@@ -985,6 +1001,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }
 
     public func dispose() {
+        cancelResize()
         cancelSubtitlePromotionWork()
         pendingSubtitleScaleAfterPromotion = nil
         // Stop VLC delegate callbacks immediately so timer threads can't enqueue
@@ -1012,6 +1029,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         pendingSubtitleSizeRestore?.cancel()
         pendingSubtitleSizeRestore = nil
         // Remember the load parameters so we can reload for embedded subtitle resize.
+        cancelResize()
         lastMediaUri = uri
         lastMediaIsAsset = isAssetUrl
         lastMediaHwAcc = hwAcc

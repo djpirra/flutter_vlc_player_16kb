@@ -5,12 +5,10 @@ public class VLCViewBuilder: NSObject, VlcPlayerApi {
     var players = [Int: VLCViewController]()
     private var registrar: FlutterPluginRegistrar
     private var messenger: FlutterBinaryMessenger
-    private var options: [String]
     
     init(registrar: FlutterPluginRegistrar) {
         self.registrar = registrar
         messenger = registrar.messenger()
-        options = []
         super.init()
         //
         VlcPlayerApiSetup.setUp(binaryMessenger: messenger, api: self)
@@ -54,14 +52,12 @@ public class VLCViewBuilder: NSObject, VlcPlayerApi {
             isAssetUrl = false
         }
         
-        options = msg.options
-        
         player.setMediaPlayerUrl(
             uri: mediaUrl,
             isAssetUrl: isAssetUrl,
             autoPlay: msg.autoPlay,
             hwAcc: msg.hwAcc?.int ?? HWAccellerationType.HW_ACCELERATION_AUTOMATIC.rawValue,
-            options: options
+            options: msg.options
         )
     }
     
@@ -97,7 +93,7 @@ public class VLCViewBuilder: NSObject, VlcPlayerApi {
             isAssetUrl: isAssetUrl,
             autoPlay: msg.autoPlay,
             hwAcc: msg.hwAcc?.int ?? HWAccellerationType.HW_ACCELERATION_AUTOMATIC.rawValue,
-            options: options
+            options: player.lastMediaOptions
         )
     }
     
