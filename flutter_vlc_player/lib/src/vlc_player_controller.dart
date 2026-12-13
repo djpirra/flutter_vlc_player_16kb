@@ -406,6 +406,7 @@ class VlcPlayerController extends ValueNotifier<VlcPlayerValue> {
     String dataSource, {
     bool? autoPlay,
     HwAcc? hwAcc,
+    int? recoveryCacheMs,
   }) async {
     _dataSourceType = DataSourceType.network;
     package = null;
@@ -414,6 +415,7 @@ class VlcPlayerController extends ValueNotifier<VlcPlayerValue> {
       dataSourceType: DataSourceType.network,
       autoPlay: autoPlay,
       hwAcc: hwAcc,
+      recoveryCacheMs: recoveryCacheMs,
     );
   }
 
@@ -448,9 +450,20 @@ class VlcPlayerController extends ValueNotifier<VlcPlayerValue> {
     String? package,
     bool? autoPlay,
     HwAcc? hwAcc,
+    int? recoveryCacheMs,
   }) async {
     _throwIfNotInitialized('setStreamUrl');
     await vlcPlayerPlatform.stop(_viewId);
+    if (recoveryCacheMs != null && Platform.isIOS) {
+      // Best effort. The next open must also work with an older native build.
+      try {
+        await MethodChannel('flutter_video_plugin/recovery/$_viewId')
+            .invokeMethod<void>('nextCacheMs', recoveryCacheMs)
+            .timeout(const Duration(milliseconds: 250));
+      } on Exception {
+        // The existing media options are the fallback.
+      }
+    }
     await vlcPlayerPlatform.setStreamUrl(
       _viewId,
       uri: dataSource,

@@ -73,6 +73,9 @@ public class VLCViewController: NSObject, FlutterPlatformView {
     private var lastMediaHwAcc: Int = 0
     // Media replacements must inherit options from this player only.
     private(set) var lastMediaOptions: [String] = []
+    private var recoveryChannel: FlutterMethodChannel?
+    private var nextCache: (ms: Int, expires: TimeInterval)?
+    private var activeMediaOptions: [String] = []
 
     public func view() -> UIView {
         return self.hostedView
@@ -110,6 +113,18 @@ public class VLCViewController: NSObject, FlutterPlatformView {
         // `self` as a value (required by Swift's two-phase initialisation).
         super.init()
         
+        recoveryChannel = FlutterMethodChannel(
+            name: "flutter_video_plugin/recovery/\(viewId)", binaryMessenger: messenger
+        )
+        recoveryChannel?.setMethodCallHandler { [weak self] call, result in
+            guard call.method == "nextCacheMs", let ms = call.arguments as? Int,
+                  (2000...8000).contains(ms) else {
+                result(FlutterMethodNotImplemented)
+                return
+            }
+            self?.nextCache = (ms, ProcessInfo.processInfo.systemUptime + 1)
+            result(nil)
+        }
         self.mediaEventChannel.setStreamHandler(self.mediaEventChannelHandler)
         self.rendererEventChannel.setStreamHandler(self.rendererEventChannelHandler)
         self.vlcMediaPlayer.drawable = self.vlcView
@@ -794,7 +809,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let capturedUri     = lastMediaUri
         let capturedIsAsset = lastMediaIsAsset
         let capturedHwAcc   = lastMediaHwAcc
-        let capturedOptions = lastMediaOptions
+        let capturedOptions = activeMediaOptions
         // Capture the track LABEL so we can re-match by name after reload even if
         // VLC assigns a different index to the same track in the restarted session.
         let capturedLabel: String? = (vlcMediaPlayer.videoSubTitlesNames as? [Int: String])?[Int(trackToRestore)]
@@ -1001,6 +1016,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }
 
     public func dispose() {
+        recoveryChannel?.setMethodCallHandler(nil)
+        recoveryChannel = nil
+        nextCache = nil
         cancelResize()
         cancelSubtitlePromotionWork()
         pendingSubtitleScaleAfterPromotion = nil
@@ -1030,6 +1048,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         pendingSubtitleSizeRestore = nil
         // Remember the load parameters so we can reload for embedded subtitle resize.
         cancelResize()
+        // A cache change applies only to this recovery of the same media.
+        // Keep the original options for subsequent zaps and normal reopens.
+        activeMediaOptions = options
+        if let pending = nextCache, pending.expires >= ProcessInfo.processInfo.systemUptime,
+           !isAssetUrl, uri == lastMediaUri {
+            activeMediaOptions.removeAll {
+                $0.hasPrefix("--network-caching=") || $0.hasPrefix(":network-caching=")
+            }
+            activeMediaOptions.append(":network-caching=\(pending.ms)")
+        }
+        nextCache = nil
         lastMediaUri = uri
         lastMediaIsAsset = isAssetUrl
         lastMediaHwAcc = hwAcc
@@ -1058,10 +1087,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         guard let media = media else { return }
         
-        if !options.isEmpty {
-            for option in options {
-                media.addOption(option)
-            }
+        for option in activeMediaOptions {
+            media.addOption(option)
         }
         
         // Bake the current subtitle font size into every new media item so the
