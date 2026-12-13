@@ -71,7 +71,11 @@ public class VLCViewController: NSObject, FlutterPlatformView {
     private var lastMediaUri: String = ""
     private var lastMediaIsAsset: Bool = false
     private var lastMediaHwAcc: Int = 0
-    private var lastMediaOptions: [String] = []
+    // Media replacements must inherit options from this player only.
+    private(set) var lastMediaOptions: [String] = []
+    private var recoveryChannel: FlutterMethodChannel?
+    private var nextCache: (ms: Int, expires: TimeInterval)?
+    private var activeMediaOptions: [String] = []
 
     public func view() -> UIView {
         return self.hostedView
@@ -109,6 +113,18 @@ public class VLCViewController: NSObject, FlutterPlatformView {
         // `self` as a value (required by Swift's two-phase initialisation).
         super.init()
         
+        recoveryChannel = FlutterMethodChannel(
+            name: "flutter_video_plugin/recovery/\(viewId)", binaryMessenger: messenger
+        )
+        recoveryChannel?.setMethodCallHandler { [weak self] call, result in
+            guard call.method == "nextCacheMs", let ms = call.arguments as? Int,
+                  (2000...8000).contains(ms) else {
+                result(FlutterMethodNotImplemented)
+                return
+            }
+            self?.nextCache = (ms, ProcessInfo.processInfo.systemUptime + 1)
+            result(nil)
+        }
         self.mediaEventChannel.setStreamHandler(self.mediaEventChannelHandler)
         self.rendererEventChannel.setStreamHandler(self.rendererEventChannelHandler)
         self.vlcMediaPlayer.drawable = self.vlcView
@@ -121,15 +137,53 @@ public class VLCViewController: NSObject, FlutterPlatformView {
         // Time change notifications are received via the standard delegate/notification mechanism.
     }
     
+    // Time-shift uses the existing input, with a cumulative storage budget
+    // per live transport. The libvlc granularity option only sizes each file.
+    private var timeShiftTS = false
+    private var remainingPause: TimeInterval = 180
+    private var pauseBegan: TimeInterval?
+    private var pauseExpiry: DispatchWorkItem?
+
+    private func finishTimeShiftPause() {
+        pauseExpiry?.cancel()
+        pauseExpiry = nil
+        if let start = pauseBegan {
+            remainingPause = max(0, remainingPause - (ProcessInfo.processInfo.systemUptime - start))
+        }
+        pauseBegan = nil
+    }
+
     public func play() {
+        finishTimeShiftPause()
         self.vlcMediaPlayer.play()
     }
     
+    private var resizeGeneration = 0
+
+    private func cancelResize() {
+        resizeGeneration &+= 1
+        pendingSubtitleSizeRestore?.cancel()
+        pendingSubtitleSizeRestore = nil
+    }
+
     public func pause() {
+        cancelResize()
         self.vlcMediaPlayer.pause()
+        guard timeShiftTS, pauseBegan == nil else { return }
+        let start = ProcessInfo.processInfo.systemUptime
+        pauseBegan = start
+        let expiry = DispatchWorkItem { [weak self] in
+            guard let self = self, self.pauseBegan == start else { return }
+            // Remain stopped until explicit play. Never start playback on expiry.
+            self.stop()
+        }
+        pauseExpiry = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + remainingPause, execute: expiry)
     }
     
     public func stop() {
+        finishTimeShiftPause()
+        cancelResize()
         self.vlcMediaPlayer.stop()
     }
     
@@ -624,8 +678,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             print("[VLC-SPU] retryRestoreSubtitleTrack: \(actual == resolvedIndex ? "success" : "gave up") track=\(resolvedIndex)")
             return
         }
+        let generation = resizeGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self else { return }
+            guard let self, self.resizeGeneration == generation else { return }
             self.retryRestoreSubtitleTrack(trackIndex: trackIndex, trackLabel: trackLabel, audioTrack: audioTrack, remainingAttempts: remainingAttempts - 1)
         }
     }
@@ -689,8 +744,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
 
         if let subData = lastExternalSubtitleData {
+            cancelResize()
             let capturedRelSize = relSize
-            print("[VLC-SPU] setSubtitleHeightScale (external): relSize=\(relSize)")
 
             // Briefly hide the current subtitle so there's no flash of old-size text.
             self.vlcMediaPlayer.currentVideoSubTitleIndex = -1
@@ -770,6 +825,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         print("[VLC-SPU] setSubtitleHeightScale (embedded): relSize=\(relSize) vlcReal=\(vlcRealIndex) → scheduling reload for track \(trackToRestore)")
 
+        cancelResize()
+        // Never restart paused media to change a subtitle font.
+        guard lastKnownIsPlaying else { return }
+        let generation = resizeGeneration
         let capturedRelSize = relSize
         let capturedTrack   = trackToRestore
         let capturedAudio   = Int32(self.vlcMediaPlayer.selectedAudioTrackIndex)
@@ -778,13 +837,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let capturedUri     = lastMediaUri
         let capturedIsAsset = lastMediaIsAsset
         let capturedHwAcc   = lastMediaHwAcc
-        let capturedOptions = lastMediaOptions
+        let capturedOptions = activeMediaOptions
         // Capture the track LABEL so we can re-match by name after reload even if
         // VLC assigns a different index to the same track in the restarted session.
         let capturedLabel: String? = (vlcMediaPlayer.videoSubTitlesNames as? [Int: String])?[Int(trackToRestore)]
 
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.resizeGeneration == generation, self.lastKnownIsPlaying else { return }
             print("[VLC-SPU] setSubtitleHeightScale (embedded): reloading media relSize=\(capturedRelSize) pos=\(capturedPos)ms label=\(capturedLabel ?? "?")")
 
             // Build a fresh VLCMedia with the updated freetype option.
@@ -823,7 +882,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 let seekFraction = Float(capturedPos - 2000) / Float(duration)
                 if seekFraction > 0 && seekFraction < 1 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                        guard let self else { return }
+                        guard let self, self.resizeGeneration == generation else { return }
                         self.vlcMediaPlayer.position = seekFraction
                         print("[VLC-SPU] setSubtitleHeightScale (embedded): sought to \(seekFraction) after reload")
                     }
@@ -834,7 +893,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             // the container.  Prefer matching by label (survives index shifts);
             // fall back to the original index if no label was captured.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                guard let self else { return }
+                guard let self, self.resizeGeneration == generation else { return }
                 self.retryRestoreSubtitleTrack(
                     trackIndex: capturedTrack,
                     trackLabel: capturedLabel,
@@ -985,6 +1044,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }
 
     public func dispose() {
+        finishTimeShiftPause()
+        recoveryChannel?.setMethodCallHandler(nil)
+        recoveryChannel = nil
+        nextCache = nil
+        cancelResize()
         cancelSubtitlePromotionWork()
         pendingSubtitleScaleAfterPromotion = nil
         // Stop VLC delegate callbacks immediately so timer threads can't enqueue
@@ -1012,6 +1076,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         pendingSubtitleSizeRestore?.cancel()
         pendingSubtitleSizeRestore = nil
         // Remember the load parameters so we can reload for embedded subtitle resize.
+        cancelResize()
+        // A cache change applies only to this recovery of the same media.
+        // Keep the original options for subsequent zaps and normal reopens.
+        finishTimeShiftPause()
+        remainingPause = 180
+        timeShiftTS = false
+        activeMediaOptions = options.filter { $0 != ":retain-live-ts" }
+        if options.contains(":retain-live-ts"), !isAssetUrl, let url = URL(string: uri),
+           ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+           url.pathExtension.lowercased() == "ts",
+           !url.path.lowercased().contains("/timeshift/") {
+            // A continuous HTTP input lets libvlc spool non-pausable TS to
+            // temporary files. Never apply this to HLS segments or VOD.
+            timeShiftTS = true
+            activeMediaOptions.append(":http-continuous")
+            activeMediaOptions.append(":input-timeshift-path=\(NSTemporaryDirectory())")
+            activeMediaOptions.append(":input-timeshift-granularity=8388608")
+        }
+        lastKnownIsPlaying = false
+        lastKnownPosition = 0
+        lastKnownDuration = 0
+        if let pending = nextCache, pending.expires >= ProcessInfo.processInfo.systemUptime,
+           !isAssetUrl, uri == lastMediaUri {
+            activeMediaOptions.removeAll {
+                $0.hasPrefix("--network-caching=") || $0.hasPrefix(":network-caching=")
+            }
+            activeMediaOptions.append(":network-caching=\(pending.ms)")
+        }
+        nextCache = nil
         lastMediaUri = uri
         lastMediaIsAsset = isAssetUrl
         lastMediaHwAcc = hwAcc
@@ -1019,7 +1112,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         // Block and drain time/state read work while stop/media swap runs so
         // vlcReadQueue never touches VLCMediaPlayer after libvlc teardown starts.
         self.mediaEventChannelHandler.beginPlaybackMutation()
-        defer { self.mediaEventChannelHandler.endPlaybackMutation() }
+        var mutating = true
+        defer {
+            if mutating { self.mediaEventChannelHandler.endPlaybackMutation() }
+        }
         self.vlcMediaPlayer.stop()
         
         var media: VLCMedia?
@@ -1040,10 +1136,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         guard let media = media else { return }
         
-        if !options.isEmpty {
-            for option in options {
-                media.addOption(option)
-            }
+        for option in activeMediaOptions {
+            media.addOption(option)
         }
         
         // Bake the current subtitle font size into every new media item so the
@@ -1067,6 +1161,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
         
         self.vlcMediaPlayer.media = media
+        self.mediaEventChannelHandler.endPlaybackMutation()
+        mutating = false
         self.vlcMediaPlayer.play()
         if !autoPlay {
             self.vlcMediaPlayer.stop()
@@ -1132,6 +1228,8 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
     //   Assertion failed: (!vlc_mutex_held(&player->timer.lock))
     // We cache isPlaying from state-change events (which fire on a safe thread).
     private var cachedIsPlaying: Bool = false
+    private var mediaGeneration = 0
+    private var cachedVideoSize = CGSize.zero
     /// Duration in milliseconds, refreshed from media.length on state changes.
     private var cachedDurationMs: Int = 0
     /// True while stop/media swap/dispose is in progress; suppresses new reads.
@@ -1158,17 +1256,16 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
         return Int((Float(cachedDurationMs) * fraction).rounded())
     }
 
-    private func deliverMediaEvent(_ event: [String: Any]) {
-        guard let mediaEventSink = self.mediaEventSink else { return }
-        if Thread.isMainThread {
-            mediaEventSink(event)
-        } else {
-            DispatchQueue.main.async {
-                mediaEventSink(event)
-            }
+    private func deliverMediaEvent(_ event: [String: Any], generation: Int) {
+        let deliver = { [weak self] in
+            guard let self = self, self.mediaGeneration == generation,
+                  !self.isPlaybackMutationInProgress else { return }
+            self.mediaEventSink?(event)
         }
+        if Thread.isMainThread { deliver() }
+        else { DispatchQueue.main.async(execute: deliver) }
     }
-    
+
     func onListen(withArguments _: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
         self.mediaEventSink = events
         return nil
@@ -1189,8 +1286,11 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
     /// Call before `stop`/media swap: suppresses new reads and drains in-flight work.
     func beginPlaybackMutation() {
         isPlaybackMutationInProgress = true
-        cachedDurationMs = 0
         vlcReadQueue.sync { /* drain legacy state-change reads */ }
+        mediaGeneration &+= 1
+        cachedDurationMs = 0
+        cachedIsPlaying = false
+        cachedVideoSize = .zero
     }
 
     /// Call after `stop`/media swap: drains stop-triggered reads, then re-enables events.
@@ -1213,10 +1313,14 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
     // In MobileVLCKit 3, duration changes come through mediaPlayerTimeChanged notification
     // and are read from player.media?.length inside sendTimeEvent.
     
-    @objc func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
-        guard self.mediaEventSink != nil,
-              self.player != nil,
+    @objc func mediaPlayerStateChanged(_ notification: Notification) {
+        // MobileVLCKit 3 delivers the player in an NSNotification.
+        // Snapshot its cached state before the next notification changes it.
+        guard let source = notification.object as? VLCMediaPlayer,
+              source === self.player,
               !isPlaybackMutationInProgress else { return }
+        let newState = source.state
+        let generation = mediaGeneration
         
         // State-change callbacks (HandleMediaInstanceStateChanged) dispatch through
         // VLCEventsHandler. With VLCEventsDefaultConfiguration (dispatchQueue=nil),
@@ -1227,12 +1331,15 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
         // so they execute off whatever thread VLCKit called us on.
         self.vlcReadQueue.async { [weak self] in
             guard let self = self,
-                  self.mediaEventSink != nil,
                   !self.isPlaybackMutationInProgress,
+                  self.mediaGeneration == generation,
                   let player = self.player else { return }
             
             let height = player.videoSize.height
             let width = player.videoSize.width
+            if width > 0 && height > 0 {
+                self.cachedVideoSize = CGSize(width: width, height: height)
+            }
             let audioTracksCount = player.audioTrackDictionary().count
             let activeAudioTrack = player.selectedAudioTrackIndex
             let spuTracksCount = player.subtitleTrackDictionary().count
@@ -1247,24 +1354,29 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
             let speed = player.rate
             let position = self.positionMs(from: player)
             // SAFE here: state-change callback thread does not hold timer.lock
-            let isPlaying = player.isPlaying
+            let isPlaying = newState == .playing || player.isPlaying
             let isSeekable = player.isSeekable
-            
-            // Cache isPlaying for use by time-event callbacks
-            self.cachedIsPlaying = isPlaying
             
             var event: [String: Any] = ["event": "unknown"]
             switch newState {
-            case .opening: event = ["event": "opening"]
+            case .opening:
+                self.cachedIsPlaying = false
+                event = ["event": "opening"]
             case .paused:
                 self.cachedIsPlaying = false
                 event = ["event": "paused"]
             case .stopped:
                 self.cachedIsPlaying = false
                 event = ["event": "stopped"]
-            case .error: event = ["event": "error"]
+            case .ended:
+                self.cachedIsPlaying = false
+                event = ["event": "ended", "position": position, "duration": duration]
+            case .error:
+                self.cachedIsPlaying = false
+                event = ["event": "error"]
             case .playing, .buffering:
-                if newState == .playing { self.cachedIsPlaying = true }
+                // A transient false sample during buffering is not a pause.
+                if isPlaying { self.cachedIsPlaying = true }
                 event = [
                     "event": newState == .playing ? "playing" : "buffering",
                     "height": height, "width": width, "speed": speed,
@@ -1280,9 +1392,9 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
             self.vlcController?.updatePlaybackCaches(
                 position: position,
                 duration: duration,
-                isPlaying: isPlaying
+                isPlaying: self.cachedIsPlaying
             )
-            self.deliverMediaEvent(event)
+            self.deliverMediaEvent(event, generation: generation)
         }
     }
     
@@ -1304,24 +1416,29 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
               !isPlaybackMutationInProgress,
               let player = self.player else { return }
         
-        let isPlaying = self.cachedIsPlaying
+        let generation = mediaGeneration
         if cachedDurationMs <= 0 {
             refreshDurationCache(from: player)
         }
         let duration = cachedDurationMs
         let position = positionMs(from: player)
         
-        vlcController?.updatePlaybackCaches(
-            position: position,
-            duration: duration,
-            isPlaying: isPlaying
-        )
-        deliverMediaEvent([
-            "event": "timeChanged",
-            "duration": duration,
-            "position": position,
-            "isPlaying": isPlaying,
-        ])
+        // Snapshot the playhead in the notification callback. Serialize only
+        // the event payload with the state updates, never the VLC time read.
+        vlcReadQueue.async { [weak self] in
+            guard let self = self, !self.isPlaybackMutationInProgress,
+                  self.mediaGeneration == generation, self.cachedIsPlaying else { return }
+            self.vlcController?.updatePlaybackCaches(
+                position: position, duration: duration, isPlaying: true
+            )
+            self.deliverMediaEvent([
+                "event": "timeChanged",
+                "duration": duration,
+                "position": position,
+                "width": self.cachedVideoSize.width, "height": self.cachedVideoSize.height,
+                "isPlaying": true,
+            ], generation: generation)
+        }
     }
 }
 
