@@ -117,6 +117,34 @@ public class VLCViewController: NSObject, FlutterPlatformView {
             name: "flutter_video_plugin/recovery/\(viewId)", binaryMessenger: messenger
         )
         recoveryChannel?.setMethodCallHandler { [weak self] call, result in
+            // Sample only on request. VLCKit provides cumulative counters for
+            // the current media, but no buffered duration or live-edge clock.
+            if call.method == "playbackStats" {
+                guard let media = self?.vlcMediaPlayer.media else {
+                    result(nil)
+                    return
+                }
+                let stats = media.statistics
+                guard stats.displayedPictures > 0 || stats.playedAudioBuffers > 0 else {
+                    result(nil)
+                    return
+                }
+                var counters = [String: Int]()
+                if stats.displayedPictures > 0 && stats.lostPictures >= 0 {
+                    counters["lostPictures"] = Int(stats.lostPictures)
+                }
+                if stats.playedAudioBuffers > 0 && stats.lostAudioBuffers >= 0 {
+                    counters["lostAudio"] = Int(stats.lostAudioBuffers)
+                }
+                if stats.demuxDiscontinuity >= 0 {
+                    counters["discontinuities"] = Int(stats.demuxDiscontinuity)
+                }
+                if stats.demuxReadBytes > 0 {
+                    counters["demuxBytes"] = Int(stats.demuxReadBytes)
+                }
+                result(counters)
+                return
+            }
             guard call.method == "nextCacheMs", let ms = call.arguments as? Int,
                   (2000...8000).contains(ms) else {
                 result(FlutterMethodNotImplemented)
@@ -1228,6 +1256,7 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
     //   Assertion failed: (!vlc_mutex_held(&player->timer.lock))
     // We cache isPlaying from state-change events (which fire on a safe thread).
     private var cachedIsPlaying: Bool = false
+    private var sentBuffering = false
     private var mediaGeneration = 0
     private var cachedVideoSize = CGSize.zero
     /// Duration in milliseconds, refreshed from media.length on state changes.
@@ -1290,6 +1319,7 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
         mediaGeneration &+= 1
         cachedDurationMs = 0
         cachedIsPlaying = false
+        sentBuffering = false
         cachedVideoSize = .zero
     }
 
@@ -1335,60 +1365,59 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
                   self.mediaGeneration == generation,
                   let player = self.player else { return }
             
-            let height = player.videoSize.height
-            let width = player.videoSize.width
-            if width > 0 && height > 0 {
-                self.cachedVideoSize = CGSize(width: width, height: height)
+            // Buffer notifications may arrive in bursts while media is still
+            // playing. They are neither clock ticks nor track changes.
+            if newState == .buffering {
+                if player.isPlaying {
+                    // Some inputs report buffering before the first playing
+                    // notification. Allow a real time tick to confirm progress.
+                    self.cachedIsPlaying = true
+                    return
+                }
+                if self.sentBuffering { return }
+                self.sentBuffering = true
             }
-            let audioTracksCount = player.audioTrackDictionary().count
-            let activeAudioTrack = player.selectedAudioTrackIndex
-            let spuTracksCount = player.subtitleTrackDictionary().count
-            // Use the optimistic lastSetSpuTrackId (via vlcController.spuTrack) so that
-            // state-change events are consistent with the Pigeon getSpuTrack() getter.
-            // Without this, a playing/buffering event immediately after setSpuTrack would
-            // send the wrong raw VLC index, resetting Flutter's selected-track indicator.
-            let activeSpuTrack = self.vlcController.map { Int($0.spuTrack) }
-                ?? player.selectedSubtitleTrackIndex
-            self.refreshDurationCache(from: player)
-            let duration = self.cachedDurationMs
-            let speed = player.rate
-            let position = self.positionMs(from: player)
-            // SAFE here: state-change callback thread does not hold timer.lock
-            let isPlaying = newState == .playing || player.isPlaying
-            let isSeekable = player.isSeekable
-            
-            var event: [String: Any] = ["event": "unknown"]
+
+            var event: [String: Any]
             switch newState {
-            case .opening:
-                self.cachedIsPlaying = false
-                event = ["event": "opening"]
-            case .paused:
-                self.cachedIsPlaying = false
-                event = ["event": "paused"]
-            case .stopped:
-                self.cachedIsPlaying = false
-                event = ["event": "stopped"]
-            case .ended:
-                self.cachedIsPlaying = false
-                event = ["event": "ended", "position": position, "duration": duration]
-            case .error:
-                self.cachedIsPlaying = false
-                event = ["event": "error"]
-            case .playing, .buffering:
-                // A transient false sample during buffering is not a pause.
-                if isPlaying { self.cachedIsPlaying = true }
-                event = [
-                    "event": newState == .playing ? "playing" : "buffering",
-                    "height": height, "width": width, "speed": speed,
-                    "duration": duration, "position": position,
-                    "audioTracksCount": audioTracksCount, "activeAudioTrack": activeAudioTrack,
-                    "spuTracksCount": spuTracksCount, "activeSpuTrack": activeSpuTrack,
-                    "isPlaying": isPlaying, "isSeekable": isSeekable,
-                ]
-                if newState == .buffering { event["buffer"] = 100.0 }
-            default: break
+            case .opening: event = ["event": "opening"]
+            case .paused: event = ["event": "paused"]
+            case .stopped: event = ["event": "stopped"]
+            case .error: event = ["event": "error"]
+            case .ended: event = ["event": "ended"]
+            case .playing: event = ["event": "playing"]
+            case .buffering: event = ["event": "buffering"]
+            default: return
             }
-            
+
+            if newState != .buffering { self.sentBuffering = false }
+            if newState == .playing || newState == .ended {
+                self.refreshDurationCache(from: player)
+            }
+            let duration = self.cachedDurationMs
+            let position = self.positionMs(from: player)
+            event["duration"] = duration
+            event["position"] = position
+
+            if newState == .playing {
+                self.cachedIsPlaying = true
+                let size = player.videoSize
+                if size.width > 0 && size.height > 0 { self.cachedVideoSize = size }
+                event["speed"] = player.rate
+                event["audioTracksCount"] = player.audioTrackDictionary().count
+                event["activeAudioTrack"] = player.selectedAudioTrackIndex
+                event["spuTracksCount"] = player.subtitleTrackDictionary().count
+                // Match the optimistic selection returned by getSpuTrack().
+                event["activeSpuTrack"] = self.vlcController.map { Int($0.spuTrack) }
+                    ?? player.selectedSubtitleTrackIndex
+                event["isSeekable"] = player.isSeekable
+            } else if newState != .buffering {
+                self.cachedIsPlaying = false
+            }
+            event["width"] = self.cachedVideoSize.width
+            event["height"] = self.cachedVideoSize.height
+            event["isPlaying"] = newState == .playing
+
             self.vlcController?.updatePlaybackCaches(
                 position: position,
                 duration: duration,
@@ -1428,6 +1457,11 @@ class VLCPlayerEventStreamHandler: NSObject, FlutterStreamHandler, VLCMediaPlaye
         vlcReadQueue.async { [weak self] in
             guard let self = self, !self.isPlaybackMutationInProgress,
                   self.mediaGeneration == generation, self.cachedIsPlaying else { return }
+            self.sentBuffering = false
+            if self.cachedVideoSize == .zero, let size = self.player?.videoSize,
+               size.width > 0 && size.height > 0 {
+                self.cachedVideoSize = size
+            }
             self.vlcController?.updatePlaybackCaches(
                 position: position, duration: duration, isPlaying: true
             )

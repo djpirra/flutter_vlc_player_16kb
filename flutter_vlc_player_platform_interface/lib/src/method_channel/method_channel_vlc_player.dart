@@ -155,7 +155,9 @@ class MethodChannelVlcPlayer extends VlcPlayerPlatform {
           const defaultBufferPercent = 100.0;
 
           return VlcMediaEvent(
-            mediaEventType: VlcMediaEventType.timeChanged,
+            mediaEventType: Platform.isIOS && map['event'] == 'buffering'
+                ? VlcMediaEventType.buffering
+                : VlcMediaEventType.timeChanged,
             size: Size(
               (map['width'] as num?)?.toDouble() ?? 0.0,
               (map['height'] as num?)?.toDouble() ?? 0.0,
