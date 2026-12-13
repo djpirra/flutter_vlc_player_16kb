@@ -453,6 +453,18 @@ class VlcPlayerController extends ValueNotifier<VlcPlayerValue> {
     int? recoveryCacheMs,
   }) async {
     _throwIfNotInitialized('setStreamUrl');
+    // The view is reused on a channel change. Publish a neutral timeline
+    // before stop so the outgoing channel can't confirm the new start.
+    value = value.copyWith(
+      isPlaying: false,
+      isBuffering: true,
+      isEnded: false,
+      playingState: PlayingState.buffering,
+      position: Duration.zero,
+      duration: Duration.zero,
+      size: Size.zero,
+      errorDescription: VlcPlayerValue.noError,
+    );
     await vlcPlayerPlatform.stop(_viewId);
     if (recoveryCacheMs != null && Platform.isIOS) {
       // Best effort. The next open must also work with an older native build.
