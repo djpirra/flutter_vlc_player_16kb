@@ -1125,12 +1125,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         lastKnownIsPlaying = false
         lastKnownPosition = 0
         lastKnownDuration = 0
-        if let pending = nextCache, pending.expires >= ProcessInfo.processInfo.systemUptime,
-           !isAssetUrl, uri == lastMediaUri {
+        // The private TS relay already holds the network reserve. Keep the
+        // decoder queue short to limit audio lost when AudioUnit flushes on
+        // pause. Re-evaluate every open so a channel change or direct fallback
+        // gets the original cache, even when the platform view is reused.
+        var cacheMs: Int?
+        if !isAssetUrl, let url = URL(string: uri),
+           url.scheme == "http", url.host == "127.0.0.1", url.port != nil,
+           url.path.hasPrefix("/grid-live/"), url.pathExtension == "ts" {
+            cacheMs = 350
+        } else if let pending = nextCache, pending.expires >= ProcessInfo.processInfo.systemUptime,
+                  !isAssetUrl, uri == lastMediaUri {
+            cacheMs = pending.ms
+        }
+        if let cacheMs = cacheMs {
             activeMediaOptions.removeAll {
                 $0.hasPrefix("--network-caching=") || $0.hasPrefix(":network-caching=")
             }
-            activeMediaOptions.append(":network-caching=\(pending.ms)")
+            activeMediaOptions.append(":network-caching=\(cacheMs)")
         }
         nextCache = nil
         lastMediaUri = uri
